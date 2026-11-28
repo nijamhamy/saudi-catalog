@@ -2,7 +2,7 @@ name: Update catalog
 
 on:
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: '17 */3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +32,9 @@ jobs:
         run: node extract.mjs
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          MAX_PER_RUN: '500'
+          MAX_PER_RUN: '150'
+          CONCURRENCY: '3'
+          RUN_BUDGET_MIN: '90'
 
       - name: Save catalog.json
         if: always()
@@ -40,4 +42,21 @@ jobs:
           git config user.name "catalog-bot"
           git config user.email "catalog-bot@users.noreply.github.com"
           git add catalog.json
-          git diff --cached --quiet || (git commit -m "Update catalog" && git push)
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update catalog"
+            pushed=0
+            for i in 1 2 3; do
+              git pull --rebase --autostash origin main || true
+              if git push; then
+                pushed=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$pushed" != "1" ]; then
+              echo "Push failed after 3 tries."
+              exit 1
+            fi
+          fi

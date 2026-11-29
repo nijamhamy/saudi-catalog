@@ -1,13 +1,17 @@
 import fs from 'fs';
 
-const KEYS = [
-    process.env.GEMINI_KEYS || '',
-    process.env.GEMINI_KEY || ''
-]
-    .join(',')
-    .split(',')
-    .map((k) => k.trim())
-    .filter(Boolean);
+/* ---------- keys: GEMINI_KEYS (comma/newline separated) + GEMINI_KEY, de-duplicated ---------- */
+const KEYS = [...new Set(
+    `${process.env.GEMINI_KEYS || ''},${process.env.GEMINI_KEY || ''}`
+        .split(/[,\s]+/)
+        .map((k) => k.trim())
+        .filter(Boolean)
+)];
+
+if (KEYS.length === 0) {
+    console.error('No Gemini API keys found in GEMINI_KEYS or GEMINI_KEY.');
+    process.exit(1);
+}
 
 const MODEL = 'gemini-3.8-flash';
 const ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
@@ -16,37 +20,27 @@ const num = (name, def) => {
     const v = Number(process.env[name]);
     return Number.isFinite(v) && v > 0 ? v : def;
 };
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-const MAX_PER_RUN = num('MAX_PER_RUN', 300);
-const BATCH_SIZE = Math.min(10, Math.max(1, Math.round(num('BATCH_SIZE', 6)))); // 1 request = 6 pages
-const CONCURRENCY = Math.min(3, Math.max(1, Math.round(num('CONCURRENCY', 2))));
-const MIN_GAP_MS = num('MIN_GAP_MS', 3000);
-const RUN_BUDGET_MIN = num('RUN_BUDGET_MIN', 90);
+const MAX_PER_RUN = num('MAX_PER_RUN', 400);                                      // pages attempted per run
+const BATCH_SIZE = clamp(Math.round(num('BATCH_SIZE', 3)), 1, 4);                 // pages per request
+const CONCURRENCY = clamp(Math.round(num('CONCURRENCY', Math.min(3, KEYS.length))), 1, 4);
+const BASE_GAP_MS = num('MIN_GAP_MS', 5000);                                      // min gap between requests PER KEY
+const RUN_BUDGET_MIN = num('RUN_BUDGET_MIN', 120);
+const MAX_TRIES = Math.round(num('MAX_TRIES', 8));                                // attempts per batch
+const MAX_FAIL_STREAK = 8;                                                        // batches failing in a row => end run
 const TIMEOUT_MS = 120000;
-const MAX_TRIES = Math.max(6, KEYS.length * 2);
-const MAX_FAIL_STREAK = Math.max(6, KEYS.length * 2);
+const IMG_TIMEOUT_MS = 45000;
+const THINKING_LEVEL = process.env.THINKING_LEVEL || '';                          // optional, e.g. "low"
 
-if (KEYS.length === 0) {
-    console.error('No Gemini API keys found in GEMINI_KEYS or GEMINI_KEY.');
-    process.exit(1);
-}
-
-let keyIndex = 0;
-const currentKey = () => KEYS[keyIndex % KEYS.length];
-const rotateKey = (reason = '') => {
-    if (KEYS.length <= 1) return;
-    keyIndex = (keyIndex + 1) % KEYS.length;
-    console.warn(`Switched to key #${(keyIndex % KEYS.length) + 1}/${KEYS.length}${reason ? ` (${reason})` : ''}`);
-};
-
-const PROMPT = `You are given multiple Saudi supermarket flyer pages labeled with page_id.
+const PROMPT = `You are given Saudi supermarket flyer pages, each preceded by its page_id (P1, P2, ...).
 For EACH page_id, extract every product with a price (SAR).
 Return JSON: {"pages":[{"page_id":string,"items":[{"name":string,"oldPrice":number|null,"offerPrice":number}]}]}
 Rules:
-- Keep exact page_id for each image. If a page has no valid products, return "items": [].
+- Use the exact page_id given before each image. If a page has no valid products, return "items": [].
 - name: exact ENGLISH product name printed next to/under the item (brand + product + size if printed). Never translate from Arabic; skip items with no English name. Ignore store name, banners, dates, slogans, unit words (Per Bag, Per Kg).
 - A big price with small digits beside it is one price (134 + 99 = 134.99).
-- offerPrice = current price; oldPrice = crossed-out price or null.
+- offerPrice = current price; oldPrice = crossed-out price (higher than offerPrice) or null.
 - Unsure about a name or price: skip it. Never guess.`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,18 +68,17 @@ for (const k of Object.keys(out)) {
 
 const save = () => {
     fs.writeFileSync('catalog.json.tmp', JSON.stringify(out));
-    fs.renameSync('catalog.json.tmp', 'catalog.json');
+    fs.renameSync('catalog.json.tmp', 'catalog.json'); // atomic
 };
 
-const todo = pages.filter((p) => !out[keyOf(p)]).slice(0, MAX_PER_RUN);
+const allTodo = pages.filter((p) => !out[keyOf(p)]);
+const todo = allTodo.slice(0, MAX_PER_RUN);
 const batches = [];
-for (let i = 0; i < todo.length; i += BATCH_SIZE) {
-    batches.push(todo.slice(i, i + BATCH_SIZE));
-}
+for (let i = 0; i < todo.length; i += BATCH_SIZE) batches.push(todo.slice(i, i + BATCH_SIZE));
 
 console.log(
-    `model: ${MODEL} | keys: ${KEYS.length} | pages: ${pages.length} | done: ${pages.length - pages.filter((p) => !out[keyOf(p)]).length} | ` +
-    `this run: ${todo.length} pages in ${batches.length} batches (${BATCH_SIZE}/req) | workers: ${CONCURRENCY}`
+    `model: ${MODEL} | keys: ${KEYS.length} | pages: ${pages.length} | done: ${pages.length - allTodo.length} | ` +
+    `removed old: ${removed} | this run: ${todo.length} pages in ${batches.length} batches (${BATCH_SIZE}/req) | workers: ${CONCURRENCY}`
 );
 save();
 
@@ -93,14 +86,47 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => { save(); process.exit(1); });
 }
 
-/* ---------- shared pacing ---------- */
-let nextSlot = 0;
-let pauseUntil = 0;
-const gate = async () => {
+/* ---------- key pool: per-key pacing, cooldown and adaptive slow-down ---------- */
+const pool = KEYS.map((key, i) => ({
+    key, id: i + 1, nextFree: 0, cooldownUntil: 0, gap: BASE_GAP_MS, strikes: 0, dead: false, deadReason: ''
+}));
+let pauseUntil = 0; // global pause, only used for 5xx overloads
+
+async function acquireKey() {
+    const live = pool.filter((k) => !k.dead);
+    if (live.length === 0) return null;
+
     const now = Date.now();
-    const at = Math.max(now, nextSlot, pauseUntil);
-    nextSlot = at + MIN_GAP_MS;
-    if (at > now) await sleep(at - now);
+    let best = live[0];
+    let bestAt = Math.max(now, best.nextFree, best.cooldownUntil, pauseUntil);
+    for (const k of live) {
+        const at = Math.max(now, k.nextFree, k.cooldownUntil, pauseUntil);
+        if (at < bestAt) { best = k; bestAt = at; }
+    }
+    best.nextFree = bestAt + best.gap; // reserve this key's next slot
+    if (bestAt > now) await sleep(bestAt - now);
+    if (best.dead) return acquireKey(); // died while we waited
+    return best;
+}
+
+const onKeyOk = (k) => {
+    k.strikes = 0;
+    k.gap = Math.max(BASE_GAP_MS, Math.round(k.gap * 0.9));
+};
+const onKeyLimited = (k, waitMs) => {
+    k.strikes++;
+    k.cooldownUntil = Date.now() + waitMs;
+    k.gap = Math.min(30000, Math.round(k.gap * 1.5));
+};
+
+const isDailyQuota = (json) => /PerDay|per day/i.test(JSON.stringify(json?.error || {}));
+
+const retryAfterMs = (res, json) => {
+    const h = Number(res.headers.get('retry-after'));
+    if (Number.isFinite(h) && h > 0) return h * 1000;
+    const info = (json?.error?.details || []).find((d) => String(d['@type'] || '').includes('RetryInfo'));
+    const s = parseFloat(info?.retryDelay);
+    return Number.isFinite(s) ? s * 1000 : 0;
 };
 
 /* ---------- output cleaning ---------- */
@@ -126,162 +152,202 @@ const cleanItems = (raw) => {
     return res;
 };
 
-const retryAfterMs = (res, json) => {
-    const h = Number(res.headers.get('retry-after'));
-    if (Number.isFinite(h) && h > 0) return h * 1000;
-    const info = (json?.error?.details || []).find((d) => String(d['@type'] || '').includes('RetryInfo'));
-    const s = parseFloat(info?.retryDelay);
-    return Number.isFinite(s) ? s * 1000 : 0;
-};
-
-/* ---------- read a batch of pages in 1 API request ---------- */
-async function readBatch(batch, deadline) {
-    const parts = [{ text: PROMPT }];
-    const loadedKeys = new Set();
-
-    await Promise.all(batch.map(async (p) => {
-        const k = keyOf(p);
-        for (let a = 1; a <= 3; a++) {
-            try {
-                const r = await fetch(p.url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-                if (r.status === 404 || r.status === 410) return;
-                if (!r.ok) throw new Error(`image HTTP ${r.status}`);
-                const mime = (r.headers.get('content-type') || 'image/jpeg').split(';')[0];
-                const b64 = Buffer.from(await r.arrayBuffer()).toString('base64');
-                parts.push({ text: `page_id: ${k}` });
-                parts.push({ inline_data: { mime_type: mime, data: b64 } });
-                loadedKeys.add(k);
-                return;
-            } catch {
-                if (a < 3) await sleep(jitter(1500 * a));
-            }
-        }
-    }));
-
-    if (loadedKeys.size === 0) return { state: 'fail', why: 'all images in batch failed' };
-
-    const body = JSON.stringify({
-        contents: [{ parts }],
-        generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0,
-            maxOutputTokens: 16384
-        }
-    });
-
-    let parseFails = 0;
-    let why = 'unknown';
-
-    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
-        if (Date.now() > deadline) return { state: 'fail', why: 'run budget reached' };
+/* ---------- images ---------- */
+async function fetchImage(p) {
+    for (let a = 1; a <= 3; a++) {
         try {
-            await gate();
-            const keyInUse = currentKey();
+            const r = await fetch(p.url, { signal: AbortSignal.timeout(IMG_TIMEOUT_MS) });
+            if (r.status === 404 || r.status === 410) return null; // image is gone
+            if (!r.ok) throw new Error(`image HTTP ${r.status}`);
+            let mime = (r.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+            if (mime.startsWith('text/')) throw new Error('not an image');
+            if (!mime.startsWith('image/')) mime = 'image/jpeg';
+            return { mime, b64: Buffer.from(await r.arrayBuffer()).toString('base64') };
+        } catch {
+            if (a < 3) await sleep(jitter(1500 * a));
+        }
+    }
+    return null;
+}
+
+/* ---------- run state ---------- */
+const deadline = Date.now() + RUN_BUDGET_MIN * 60000;
+let claimed = 0, okPages = 0, failBatches = 0, failStreak = 0, stopAll = false, fatalMsg = '';
+
+/* ---------- read one batch (1 API request) ----------
+   returns { state:'ok', results:{key:items} } | { state:'fail', why, split } | { state:'fatal'|'nokeys', why } */
+async function readBatch(batch) {
+    const images = await Promise.all(batch.map(fetchImage));
+    const parts = [{ text: PROMPT }];
+    const idToKey = {};
+    let n = 0;
+    batch.forEach((p, i) => {
+        if (!images[i]) return;
+        const id = `P${++n}`;
+        idToKey[id] = keyOf(p);
+        parts.push({ text: `page_id: ${id}` });
+        parts.push({ inline_data: { mime_type: images[i].mime, data: images[i].b64 } });
+    });
+    if (n === 0) return { state: 'fail', why: 'no images could be loaded', split: false };
+
+    const generationConfig = { responseMimeType: 'application/json', temperature: 0, maxOutputTokens: 8192 };
+    if (THINKING_LEVEL) generationConfig.thinkingConfig = { thinkingLevel: THINKING_LEVEL };
+    const body = JSON.stringify({ contents: [{ parts }], generationConfig });
+    const canSplit = n > 1;
+
+    let tries = 0, parseFails = 0, why = 'unknown';
+
+    while (tries < MAX_TRIES) {
+        if (stopAll) return { state: 'fail', why: 'run stopped', split: false };
+        if (Date.now() > deadline) return { state: 'fail', why: 'run budget reached', split: false };
+
+        const k = await acquireKey();
+        if (!k) return { state: 'nokeys', why: 'no usable API keys left' };
+
+        try {
             const res = await fetch(ENDPOINT, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyInUse },
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k.key },
                 signal: AbortSignal.timeout(TIMEOUT_MS),
                 body
             });
             const json = await res.json().catch(() => ({}));
 
             if (res.status === 429) {
-                why = '429';
-                if (KEYS.length > 1) {
-                    rotateKey('429 limit');
-                    await sleep(1500);
-                } else {
-                    const wait = Math.min(120000, Math.max(retryAfterMs(res, json), 15000 * attempt));
-                    pauseUntil = Math.max(pauseUntil, Date.now() + wait);
-                    console.warn(`429 limit, pausing ${Math.round(wait / 1000)}s (try ${attempt}/${MAX_TRIES})`);
+                if (isDailyQuota(json)) {
+                    k.dead = true;
+                    k.deadReason = 'daily';
+                    console.warn(`Key #${k.id}: daily quota used up, disabled for this run.`);
+                    continue; // try another key, does not count as a failed attempt
                 }
+                const wait = Math.min(180000, Math.max(retryAfterMs(res, json), 20000 * 2 ** Math.min(k.strikes, 3)));
+                onKeyLimited(k, wait);
+                tries++;
+                why = '429';
+                console.warn(`Key #${k.id}: 429, cooling ${Math.round(wait / 1000)}s (try ${tries}/${MAX_TRIES})`);
                 continue;
             }
+
             if (res.status >= 500) {
-                const wait = jitter(Math.min(60000, 6000 * attempt));
+                tries++;
                 why = `HTTP ${res.status}`;
-                console.warn(`Gemini busy (${res.status}), retry in ${Math.round(wait / 1000)}s`);
+                const wait = jitter(Math.min(60000, 6000 * tries));
+                pauseUntil = Math.max(pauseUntil, Date.now() + Math.min(wait, 20000));
+                console.warn(`Gemini busy (${res.status}), retry in ${Math.round(wait / 1000)}s (try ${tries}/${MAX_TRIES})`);
                 await sleep(wait);
                 continue;
             }
+
             if (!res.ok) {
                 const msg = JSON.stringify(json.error || json).slice(0, 400);
-                console.error('GEMINI ERROR', res.status, msg);
-                const badKey = res.status === 400 && /api key/i.test(msg);
-                if (badKey || res.status === 401 || res.status === 403) {
-                    if (KEYS.length > 1 && attempt < KEYS.length) {
-                        rotateKey(`HTTP ${res.status}`);
-                        continue;
-                    }
-                    return { state: 'fatal', why: msg };
-                }
+                console.error(`GEMINI ERROR (key #${k.id})`, res.status, msg);
                 if (res.status === 404) return { state: 'fatal', why: msg };
-                return { state: 'fail', why: `HTTP ${res.status}` };
+                if (res.status === 401 || res.status === 403 || (res.status === 400 && /api key/i.test(msg))) {
+                    k.dead = true;
+                    k.deadReason = 'invalid';
+                    console.warn(`Key #${k.id}: rejected, disabled for this run.`);
+                    continue;
+                }
+                return { state: 'fail', why: `HTTP ${res.status}`, split: canSplit };
             }
+
+            onKeyOk(k);
 
             const cand = json.candidates?.[0];
             const txt = cand?.content?.parts?.map((x) => x.text || '').join('') || '';
             if (!txt) {
-                return { state: 'fail', why: `empty reply (${cand?.finishReason || json.promptFeedback?.blockReason || 'no reason'})` };
+                return {
+                    state: 'fail',
+                    why: `empty reply (${cand?.finishReason || json.promptFeedback?.blockReason || 'no reason'})`,
+                    split: canSplit
+                };
             }
 
+            let list;
             try {
                 const parsed = JSON.parse(txt);
-                const pageList = Array.isArray(parsed?.pages) ? parsed.pages : [];
-                const results = {};
-                for (const entry of pageList) {
-                    const pid = String(entry?.page_id || '').trim();
-                    if (loadedKeys.has(pid)) {
-                        results[pid] = cleanItems(entry.items);
-                    }
-                }
-                if (Object.keys(results).length === 0) {
-                    why = 'no matching page_id returned';
-                    if (++parseFails >= 2) return { state: 'fail', why };
-                    continue;
-                }
-                return { state: 'ok', results };
+                list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.pages) ? parsed.pages : [];
             } catch {
                 why = `bad JSON (${cand?.finishReason || '?'})`;
-                if (++parseFails >= 2) return { state: 'fail', why };
+                if (++parseFails >= 2) return { state: 'fail', why, split: canSplit };
+                tries++;
+                continue;
             }
+
+            const results = {};
+            for (const entry of list) {
+                const m = /P\d+/i.exec(String(entry?.page_id ?? ''));
+                const id = m ? m[0].toUpperCase() : '';
+                if (idToKey[id]) results[idToKey[id]] = cleanItems(entry.items);
+            }
+            // Fallback: ids missing but the model answered one entry per page, in order.
+            if (Object.keys(results).length === 0 && list.length === n) {
+                Object.values(idToKey).forEach((key, i) => { results[key] = cleanItems(list[i]?.items); });
+            }
+            if (Object.keys(results).length === 0) {
+                return { state: 'fail', why: 'no matching page_id returned', split: canSplit };
+            }
+            return { state: 'ok', results };
         } catch (e) {
+            tries++;
             why = `${e.name} ${e.message}`;
-            await sleep(jitter(Math.min(30000, 4000 * attempt)));
+            console.warn(`Request problem: ${why} (try ${tries}/${MAX_TRIES})`);
+            await sleep(jitter(Math.min(30000, 4000 * tries)));
         }
     }
-    return { state: 'fail', why };
+    return { state: 'fail', why, split: false };
+}
+
+/* A multi-page batch that fails on content is retried page by page. */
+async function readWithSplit(batch) {
+    const r = await readBatch(batch);
+    if (r.state !== 'fail' || !r.split) return r;
+
+    console.warn(`Batch failed (${r.why}); retrying its ${batch.length} pages one by one.`);
+    const results = {};
+    for (const p of batch) {
+        if (stopAll || Date.now() > deadline) break;
+        const one = await readBatch([p]);
+        if (one.state === 'ok') Object.assign(results, one.results);
+        else if (one.state === 'fatal' || one.state === 'nokeys') return one;
+    }
+    return Object.keys(results).length ? { state: 'ok', results } : r;
 }
 
 /* ---------- worker pool ---------- */
-const deadline = Date.now() + RUN_BUDGET_MIN * 60000;
-let claimed = 0, okPages = 0, failBatches = 0, failStreak = 0, stopAll = false, fatalMsg = '';
-
 async function worker() {
     while (!stopAll && claimed < batches.length && Date.now() < deadline) {
-        const batchIdx = claimed++;
-        const batch = batches[batchIdx];
+        const idx = claimed++;
+        const batch = batches[idx];
         const t0 = Date.now();
 
-        const r = await readBatch(batch, deadline);
+        const r = await readWithSplit(batch);
 
         if (r.state === 'ok') {
-            let batchItems = 0;
-            for (const [pid, items] of Object.entries(r.results)) {
-                out[pid] = { items };
-                okPages++;
-                batchItems += items.length;
+            let items = 0;
+            const keys = Object.keys(r.results);
+            for (const [k, list] of Object.entries(r.results)) {
+                out[k] = { items: list };
+                items += list.length;
             }
+            okPages += keys.length;
             failStreak = 0;
             save();
-            console.log(`[Batch ${batchIdx + 1}/${batches.length}] ${Object.keys(r.results).length} pages, ${batchItems} items in ${Math.round((Date.now() - t0) / 1000)}s`);
+            console.log(
+                `[Batch ${idx + 1}/${batches.length}] ${keys.length}/${batch.length} pages, ${items} items ` +
+                `in ${Math.round((Date.now() - t0) / 1000)}s`
+            );
         } else if (r.state === 'fatal') {
             fatalMsg = r.why;
             stopAll = true;
+        } else if (r.state === 'nokeys') {
+            console.warn(r.why);
+            stopAll = true;
         } else {
+            // Left out of catalog.json on purpose: the next run retries these pages.
             failBatches++;
-            if (!r.why.startsWith('run budget')) failStreak++;
-            console.warn(`[Batch ${batchIdx + 1}] skipped for now: ${r.why}`);
+            if (r.why !== 'run stopped' && !r.why.startsWith('run budget')) failStreak++;
+            console.warn(`[Batch ${idx + 1}] skipped for now: ${r.why}`);
             if (failStreak >= MAX_FAIL_STREAK) {
                 console.warn(`${failStreak} batches failed in a row. Ending this run; later runs retry.`);
                 stopAll = true;
@@ -294,11 +360,16 @@ await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 
 save();
 const items = Object.values(out).reduce((n, v) => n + (v.items?.length || 0), 0);
+const alive = pool.filter((k) => !k.dead).length;
 console.log(
     `finished. pages read this run: ${okPages} | failed batches (retry next run): ${failBatches} | ` +
-    `total pages in catalog: ${Object.keys(out).length} | total products: ${items}`
+    `keys still usable: ${alive}/${pool.length} | pages in catalog: ${Object.keys(out).length} | products: ${items}`
 );
 
+if (alive === 0 && pool.every((k) => k.deadReason === 'invalid')) {
+    console.error('All API keys were rejected. Check GEMINI_KEYS / GEMINI_KEY secrets.');
+    process.exit(1);
+}
 if (fatalMsg) {
     console.error('Stopped by a fatal API error:', fatalMsg);
     process.exit(1);

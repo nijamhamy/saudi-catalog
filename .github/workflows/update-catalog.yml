@@ -34,8 +34,8 @@ jobs:
         env:
           GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          MAX_PER_RUN: '400'
-          BATCH_SIZE: '3'
+          MAX_PER_RUN: '150'
+          BATCH_SIZE: '2'
           CONCURRENCY: '2'
           MIN_GAP_MS: '6000'
           RUN_BUDGET_MIN: '120'

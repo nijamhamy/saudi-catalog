@@ -22,14 +22,15 @@ const num = (name, def) => {
 };
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-const MAX_PER_RUN = num('MAX_PER_RUN', 400);                                      // pages attempted per run
-const BATCH_SIZE = clamp(Math.round(num('BATCH_SIZE', 3)), 1, 4);                 // pages per request
-const CONCURRENCY = clamp(Math.round(num('CONCURRENCY', Math.min(3, KEYS.length))), 1, 4);
-const BASE_GAP_MS = num('MIN_GAP_MS', 5000);                                      // min gap between requests PER KEY
+const MAX_PER_RUN = num('MAX_PER_RUN', 150);                                      // pages attempted per run
+const BATCH_SIZE = clamp(Math.round(num('BATCH_SIZE', 2)), 1, 4);                 // pages per request
+const CONCURRENCY = clamp(Math.round(num('CONCURRENCY', 2)), 1, 3);
+const BASE_GAP_MS = num('MIN_GAP_MS', 6000);                                      // min gap between requests PER KEY
 const RUN_BUDGET_MIN = num('RUN_BUDGET_MIN', 120);
-const MAX_TRIES = Math.round(num('MAX_TRIES', 8));                                // attempts per batch
+const MAX_TRIES = Math.round(num('MAX_TRIES', 5));                                // attempts per request group
+const MAX_TIMEOUTS = 2;                                                           // timeouts allowed per request group
 const MAX_FAIL_STREAK = 8;                                                        // batches failing in a row => end run
-const TIMEOUT_MS = 120000;
+const TIMEOUT_MS = num('TIMEOUT_MS', 90000);
 const IMG_TIMEOUT_MS = 45000;
 const THINKING_LEVEL = process.env.THINKING_LEVEL || '';                          // optional, e.g. "low"
 
@@ -86,11 +87,31 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => { save(); process.exit(1); });
 }
 
+/* ---------- run state ---------- */
+const deadline = Date.now() + RUN_BUDGET_MIN * 60000;
+let claimed = 0, okPages = 0, failBatches = 0, failStreak = 0, stopAll = false, fatalMsg = '';
+let pauseUntil = 0;          // global pause (overload)
+let overloadStreak = 0;      // consecutive timeouts / 5xx across all workers
+let overloadPauses = 0;
+
+const noteOverload = () => {
+    overloadStreak++;
+    if (overloadStreak < 6) return;
+    overloadStreak = 0;
+    overloadPauses++;
+    if (overloadPauses >= 3) {
+        console.warn('Gemini keeps timing out or returning 5xx. Ending this run to save quota; later runs retry.');
+        stopAll = true;
+    } else {
+        pauseUntil = Math.max(pauseUntil, Date.now() + 120000);
+        console.warn('Gemini overloaded: pausing all workers for 120s.');
+    }
+};
+
 /* ---------- key pool: per-key pacing, cooldown and adaptive slow-down ---------- */
 const pool = KEYS.map((key, i) => ({
     key, id: i + 1, nextFree: 0, cooldownUntil: 0, gap: BASE_GAP_MS, strikes: 0, dead: false, deadReason: ''
 }));
-let pauseUntil = 0; // global pause, only used for 5xx overloads
 
 async function acquireKey() {
     const live = pool.filter((k) => !k.dead);
@@ -119,7 +140,20 @@ const onKeyLimited = (k, waitMs) => {
     k.gap = Math.min(30000, Math.round(k.gap * 1.5));
 };
 
-const isDailyQuota = (json) => /PerDay|per day/i.test(JSON.stringify(json?.error || {}));
+/* Quota IDs named in a 429 body, e.g. "GenerateRequestsPerDayPerProjectPerModel-FreeTier". */
+const quotaIdsOf = (json) =>
+    (json?.error?.details || [])
+        .flatMap((d) => (Array.isArray(d.violations) ? d.violations : []))
+        .map((v) => String(v.quotaId || ''))
+        .filter(Boolean);
+
+/* Daily only when a per-DAY quota is named and no per-MINUTE quota is. */
+const isDailyQuota = (json, ids) => {
+    if (ids.length > 0) {
+        return ids.some((i) => /PerDay/i.test(i)) && !ids.some((i) => /PerMinute/i.test(i));
+    }
+    return /per day|PerDay/i.test(String(json?.error?.message || ''));
+};
 
 const retryAfterMs = (res, json) => {
     const h = Number(res.headers.get('retry-after'));
@@ -170,10 +204,6 @@ async function fetchImage(p) {
     return null;
 }
 
-/* ---------- run state ---------- */
-const deadline = Date.now() + RUN_BUDGET_MIN * 60000;
-let claimed = 0, okPages = 0, failBatches = 0, failStreak = 0, stopAll = false, fatalMsg = '';
-
 /* ---------- read one batch (1 API request) ----------
    returns { state:'ok', results:{key:items} } | { state:'fail', why, split } | { state:'fatal'|'nokeys', why } */
 async function readBatch(batch) {
@@ -195,7 +225,7 @@ async function readBatch(batch) {
     const body = JSON.stringify({ contents: [{ parts }], generationConfig });
     const canSplit = n > 1;
 
-    let tries = 0, parseFails = 0, why = 'unknown';
+    let tries = 0, timeouts = 0, parseFails = 0, why = 'unknown';
 
     while (tries < MAX_TRIES) {
         if (stopAll) return { state: 'fail', why: 'run stopped', split: false };
@@ -203,6 +233,7 @@ async function readBatch(batch) {
 
         const k = await acquireKey();
         if (!k) return { state: 'nokeys', why: 'no usable API keys left' };
+        if (stopAll) return { state: 'fail', why: 'run stopped', split: false };
 
         try {
             const res = await fetch(ENDPOINT, {
@@ -214,25 +245,32 @@ async function readBatch(batch) {
             const json = await res.json().catch(() => ({}));
 
             if (res.status === 429) {
-                if (isDailyQuota(json)) {
+                const ids = quotaIdsOf(json);
+                if (isDailyQuota(json, ids)) {
                     k.dead = true;
                     k.deadReason = 'daily';
-                    console.warn(`Key #${k.id}: daily quota used up, disabled for this run.`);
-                    continue; // try another key, does not count as a failed attempt
+                    console.warn(
+                        `Key #${k.id}: daily quota used up, disabled for this run. ` +
+                        `Quota: ${ids.join(', ') || String(json?.error?.message || '').slice(0, 160)}`
+                    );
+                    continue; // try another key; not counted as a failed attempt
                 }
                 const wait = Math.min(180000, Math.max(retryAfterMs(res, json), 20000 * 2 ** Math.min(k.strikes, 3)));
                 onKeyLimited(k, wait);
                 tries++;
                 why = '429';
-                console.warn(`Key #${k.id}: 429, cooling ${Math.round(wait / 1000)}s (try ${tries}/${MAX_TRIES})`);
+                console.warn(
+                    `Key #${k.id}: 429 (${ids.join(', ') || 'no quota id'}), cooling ${Math.round(wait / 1000)}s ` +
+                    `(try ${tries}/${MAX_TRIES})`
+                );
                 continue;
             }
 
             if (res.status >= 500) {
                 tries++;
                 why = `HTTP ${res.status}`;
+                noteOverload();
                 const wait = jitter(Math.min(60000, 6000 * tries));
-                pauseUntil = Math.max(pauseUntil, Date.now() + Math.min(wait, 20000));
                 console.warn(`Gemini busy (${res.status}), retry in ${Math.round(wait / 1000)}s (try ${tries}/${MAX_TRIES})`);
                 await sleep(wait);
                 continue;
@@ -252,6 +290,7 @@ async function readBatch(batch) {
             }
 
             onKeyOk(k);
+            overloadStreak = 0;
 
             const cand = json.candidates?.[0];
             const txt = cand?.content?.parts?.map((x) => x.text || '').join('') || '';
@@ -292,13 +331,21 @@ async function readBatch(batch) {
             tries++;
             why = `${e.name} ${e.message}`;
             console.warn(`Request problem: ${why} (try ${tries}/${MAX_TRIES})`);
+            if (e.name === 'TimeoutError') {
+                timeouts++;
+                noteOverload();
+                // Do not keep re-sending the same heavy request: give up this group
+                // (a multi-page batch is then retried page by page).
+                if (timeouts >= MAX_TIMEOUTS) return { state: 'fail', why, split: canSplit };
+            }
             await sleep(jitter(Math.min(30000, 4000 * tries)));
         }
     }
     return { state: 'fail', why, split: false };
 }
 
-/* A multi-page batch that fails on content is retried page by page. */
+/* A multi-page batch that fails on content or timeouts is retried page by page,
+   but the split stops as soon as Gemini looks overloaded, to save quota. */
 async function readWithSplit(batch) {
     const r = await readBatch(batch);
     if (r.state !== 'fail' || !r.split) return r;
@@ -310,6 +357,7 @@ async function readWithSplit(batch) {
         const one = await readBatch([p]);
         if (one.state === 'ok') Object.assign(results, one.results);
         else if (one.state === 'fatal' || one.state === 'nokeys') return one;
+        else if (/Timeout|HTTP 5|429/.test(one.why)) break;
     }
     return Object.keys(results).length ? { state: 'ok', results } : r;
 }

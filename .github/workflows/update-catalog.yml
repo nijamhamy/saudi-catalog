@@ -15,7 +15,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -27,17 +27,18 @@ jobs:
         run: node makePages.mjs
         env:
           BLOGGER_KEY: ${{ secrets.BLOGGER_KEY }}
+          IMG_SIZE: '1280'
 
       - name: Read new pages with Gemini
         run: node extract.mjs
         env:
           GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          MAX_PER_RUN: '300'
-          BATCH_SIZE: '6'
+          MAX_PER_RUN: '400'
+          BATCH_SIZE: '3'
           CONCURRENCY: '2'
-          MIN_GAP_MS: '3000'
-          RUN_BUDGET_MIN: '90'
+          MIN_GAP_MS: '6000'
+          RUN_BUDGET_MIN: '120'
 
       - name: Save catalog.json
         if: always()
@@ -51,8 +52,8 @@ jobs:
             git commit -m "Update catalog"
             pushed=0
             for i in 1 2 3; do
-              git pull --rebase --autostash origin main || true
-              if git push; then
+              git pull --rebase --autostash origin "$GITHUB_REF_NAME" || git rebase --abort || true
+              if git push origin "HEAD:$GITHUB_REF_NAME"; then
                 pushed=1
                 break
               fi

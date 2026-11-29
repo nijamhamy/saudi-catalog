@@ -1,6 +1,14 @@
 import fs from 'fs';
 
-const KEY = process.env.GEMINI_KEY;
+const KEYS = [
+    process.env.GEMINI_KEYS || '',
+    process.env.GEMINI_KEY || ''
+]
+    .join(',')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+
 const MODEL = 'gemini-3.8-flash';
 const ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
 
@@ -9,18 +17,26 @@ const num = (name, def) => {
     return Number.isFinite(v) && v > 0 ? v : def;
 };
 
-const MAX_PER_RUN = num('MAX_PER_RUN', 150);          // max pages attempted per run
+const MAX_PER_RUN = num('MAX_PER_RUN', 250);
 const CONCURRENCY = Math.min(4, Math.max(1, Math.round(num('CONCURRENCY', 3))));
-const MIN_GAP_MS = num('MIN_GAP_MS', 1500);           // min gap between request starts (all workers)
-const RUN_BUDGET_MIN = num('RUN_BUDGET_MIN', 90);     // stop starting new work after this
+const MIN_GAP_MS = num('MIN_GAP_MS', 1200);
+const RUN_BUDGET_MIN = num('RUN_BUDGET_MIN', 90);
 const TIMEOUT_MS = 90000;
-const MAX_TRIES = 6;
-const MAX_FAIL_STREAK = 6;                            // consecutive failed pages => quota/outage, end run
+const MAX_TRIES = Math.max(6, KEYS.length * 2);
+const MAX_FAIL_STREAK = Math.max(6, KEYS.length * 2);
 
-if (!KEY) {
-    console.error('GEMINI_KEY is not set.');
+if (KEYS.length === 0) {
+    console.error('No Gemini API keys found in GEMINI_KEYS or GEMINI_KEY.');
     process.exit(1);
 }
+
+let keyIndex = 0;
+const currentKey = () => KEYS[keyIndex % KEYS.length];
+const rotateKey = (reason = '') => {
+    if (KEYS.length <= 1) return;
+    keyIndex = (keyIndex + 1) % KEYS.length;
+    console.warn(`Switched to key #${(keyIndex % KEYS.length) + 1}/${KEYS.length}${reason ? ` (${reason})` : ''}`);
+};
 
 const PROMPT = `Saudi supermarket flyer page. List every product with a price (SAR).
 JSON: {"items":[{"name":string,"oldPrice":number|null,"offerPrice":number}]}
@@ -54,14 +70,14 @@ for (const k of Object.keys(out)) {
 
 const save = () => {
     fs.writeFileSync('catalog.json.tmp', JSON.stringify(out));
-    fs.renameSync('catalog.json.tmp', 'catalog.json'); // atomic: never leaves a half-written file
+    fs.renameSync('catalog.json.tmp', 'catalog.json');
 };
 
 const todo = pages.filter((p) => !out[keyOf(p)]);
 const limit = Math.min(todo.length, MAX_PER_RUN);
 console.log(
-    `model: ${MODEL} | pages: ${pages.length} | done: ${pages.length - todo.length} | removed old: ${removed} | ` +
-    `this run: ${limit} | workers: ${CONCURRENCY}`
+    `model: ${MODEL} | keys: ${KEYS.length} | pages: ${pages.length} | done: ${pages.length - todo.length} | ` +
+    `removed old: ${removed} | this run: ${limit} | workers: ${CONCURRENCY}`
 );
 save();
 
@@ -110,8 +126,7 @@ const retryAfterMs = (res, json) => {
     return Number.isFinite(s) ? s * 1000 : 0;
 };
 
-/* ---------- read one page ----------
-   returns { state: 'ok', items } | { state: 'fail', why } | { state: 'fatal', why } */
+/* ---------- read one page ---------- */
 async function readPage(p, deadline) {
     let b64, mime;
     for (let a = 1; a <= 3; a++) {
@@ -149,20 +164,26 @@ async function readPage(p, deadline) {
         if (Date.now() > deadline) return { state: 'fail', why: 'run budget reached' };
         try {
             await gate();
+            const keyInUse = currentKey();
             const res = await fetch(ENDPOINT, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': KEY },
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyInUse },
                 signal: AbortSignal.timeout(TIMEOUT_MS),
                 body
             });
             const json = await res.json().catch(() => ({}));
 
             if (res.status === 429) {
-                const wait = Math.min(120000, Math.max(retryAfterMs(res, json), 15000 * attempt));
-                pauseUntil = Math.max(pauseUntil, Date.now() + wait); // all workers back off together
                 why = '429';
-                console.warn(`429 limit, pausing ${Math.round(wait / 1000)}s (try ${attempt}/${MAX_TRIES})`);
-                continue; // gate() on the next loop waits for the pause
+                if (KEYS.length > 1) {
+                    rotateKey('429 limit');
+                    await sleep(1500);
+                } else {
+                    const wait = Math.min(120000, Math.max(retryAfterMs(res, json), 15000 * attempt));
+                    pauseUntil = Math.max(pauseUntil, Date.now() + wait);
+                    console.warn(`429 limit, pausing ${Math.round(wait / 1000)}s (try ${attempt}/${MAX_TRIES})`);
+                }
+                continue;
             }
             if (res.status >= 500) {
                 const wait = jitter(Math.min(60000, 6000 * attempt));
@@ -175,8 +196,15 @@ async function readPage(p, deadline) {
                 const msg = JSON.stringify(json.error || json).slice(0, 400);
                 console.error('GEMINI ERROR', res.status, msg);
                 const badKey = res.status === 400 && /api key/i.test(msg);
-                if (badKey || [401, 403, 404].includes(res.status)) return { state: 'fatal', why: msg };
-                return { state: 'fail', why: `HTTP ${res.status}` }; // bad request for this page only
+                if (badKey || res.status === 401 || res.status === 403) {
+                    if (KEYS.length > 1 && attempt < KEYS.length) {
+                        rotateKey(`HTTP ${res.status}`);
+                        continue;
+                    }
+                    return { state: 'fatal', why: msg };
+                }
+                if (res.status === 404) return { state: 'fatal', why: msg };
+                return { state: 'fail', why: `HTTP ${res.status}` };
             }
 
             const cand = json.candidates?.[0];
@@ -220,14 +248,13 @@ async function worker() {
             console.log(`[${okCount}] ${key}: ${r.items.length} items in ${Math.round((Date.now() - t0) / 1000)}s`);
         } else if (r.state === 'fatal') {
             fatalMsg = r.why;
-            stopAll = true; // invalid key / model not found: nothing will work
+            stopAll = true;
         } else {
-            // Left out of catalog.json on purpose: the next run retries it automatically.
             failCount++;
             if (!r.why.startsWith('run budget')) failStreak++;
             console.warn(`[${key}] skipped for now: ${r.why}`);
             if (failStreak >= MAX_FAIL_STREAK) {
-                console.warn(`${failStreak} pages failed in a row (quota or outage?). Ending this run; later runs retry.`);
+                console.warn(`${failStreak} pages failed in a row. Ending this run; later runs retry.`);
                 stopAll = true;
             }
         }

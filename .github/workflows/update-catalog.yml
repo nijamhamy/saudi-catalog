@@ -31,8 +31,9 @@ jobs:
       - name: Read new pages with Gemini
         run: node extract.mjs
         env:
+          GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          MAX_PER_RUN: '150'
+          MAX_PER_RUN: '250'
           CONCURRENCY: '3'
           RUN_BUDGET_MIN: '90'
 

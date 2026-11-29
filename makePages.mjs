@@ -2,9 +2,54 @@ import fs from 'fs';
 
 const KEY = process.env.BLOGGER_KEY;
 const BLOG_ID = '1702191836326079912';
-const HIDDEN = ['jobs', 'saudi arabia jobs', 'uae jobs', 'qatar jobs', 'kuwait jobs'];
-const IMG_SIZE = 1280; // sharp enough for price text, cheaper than 1600
-const MAX_PAGES_OF_POSTS = 200; // safety guard against endless pagination
+
+// Jobs, General, மற்றும் Special Offer ஆகியவற்றைத் தவிர்த்து மற்ற எல்லா சூப்பர் மார்க்கெட் ஆஃபர்களும் எடுக்கப்படும்
+const EXCLUDED_LABELS = [
+    'jobs',
+    'saudi arabia jobs',
+    'uae jobs',
+    'qatar jobs',
+    'kuwait jobs',
+    'general',
+    'special offer'
+];
+
+// உங்கள் ஆப்பில் உள்ள எல்லா சூப்பர் மார்க்கெட் ஸ்டோர்களும் (Pharmacy உட்பட)
+const ALL_STORES = [
+    'Panda',
+    'Hyper Panda',
+    'Othaim',
+    'Lulu',
+    'Danube',
+    'Tamimi',
+    'Carrefour',
+    'Farm',
+    'BinDawood',
+    'Bindawood',
+    'Bin Dawood',
+    'Al Raya',
+    'An Nukhba',
+    'Nesto',
+    'LuLu Hypermarket',
+    'Jarir',
+    'Extra',
+    'Aljazeera',
+    'Al Kaifak',
+    'Al Madina',
+    'Almanea',
+    'Al Sadhan',
+    'Al Wafa',
+    'City Flower',
+    'Grand',
+    'Mark & Save',
+    'Noori',
+    'Pharmacy',
+    'Ramez',
+    'Saco'
+];
+
+const IMG_SIZE = 1280;
+const MAX_PAGES_OF_POSTS = 200;
 
 if (!KEY) {
     console.error('BLOGGER_KEY is not set.');
@@ -21,7 +66,7 @@ async function fetchJson(url) {
             const json = await res.json().catch(() => ({}));
             if (res.ok) return json;
             lastErr = `HTTP ${res.status} ${JSON.stringify(json).slice(0, 300)}`;
-            if (res.status !== 429 && res.status < 500) break; // not retryable
+            if (res.status !== 429 && res.status < 500) break;
         } catch (e) {
             lastErr = `${e.name} ${e.message}`;
         }
@@ -57,12 +102,10 @@ try {
         if (!pageToken) break;
     }
 } catch (e) {
-    // Do not touch pages.json / catalog.json when the fetch is incomplete.
     console.error('Blogger error:', e.message);
     process.exit(1);
 }
 
-/* Same label rules as the app: "Valid:2026-12-01" or a bare "2026-12-01". */
 const validUntilOf = (labels = []) => {
     for (const l of labels) {
         const c = l.trim();
@@ -72,8 +115,6 @@ const validUntilOf = (labels = []) => {
     return '';
 };
 
-/* Expired = the end date is before today.
-   Posts with no date, and hour-based offers ("... to 18:00"), are kept. */
 const isExpired = (labels) => {
     const v = validUntilOf(labels);
     if (!v || v.includes('to')) return false;
@@ -86,7 +127,23 @@ const isExpired = (labels) => {
     return end < new Date();
 };
 
-/* Normalise Blogger/Google image URLs to one clean, sharp size. */
+const hasExcludedLabel = (labels = []) =>
+    labels.some((l) => EXCLUDED_LABELS.includes(l.trim().toLowerCase()));
+
+const hasTargetStoreLabel = (labels = []) => {
+    const normalized = labels.map((l) => l.trim().toLowerCase());
+    if (normalized.includes('general') || normalized.includes('special offer')) return false;
+
+    return normalized.some((l) => {
+        const clean = l.startsWith('store:') ? l.replace('store:', '').trim() : l;
+        if (clean === 'general' || clean === 'special offer') return false;
+        return ALL_STORES.some((store) => {
+            const s = store.toLowerCase();
+            return clean === s || clean.includes(s);
+        });
+    });
+};
+
 const normalizeUrl = (src) =>
     src
         .replace(/&amp;/g, '&')
@@ -97,10 +154,18 @@ const normalizeUrl = (src) =>
 
 const pages = [];
 let skippedExpired = 0;
+let skippedExcludedOrOther = 0;
 
 for (const post of posts) {
-    if ((post.labels || []).some((l) => HIDDEN.includes(l.trim().toLowerCase()))) continue;
-    if (isExpired(post.labels)) { skippedExpired++; continue; }
+    const labels = post.labels || [];
+    if (hasExcludedLabel(labels) || !hasTargetStoreLabel(labels)) {
+        skippedExcludedOrOther++;
+        continue;
+    }
+    if (isExpired(labels)) {
+        skippedExpired++;
+        continue;
+    }
 
     const imgs = [...(post.content || '').matchAll(/<img[^>]+src=["']([^"']+)["']/g)]
         .map((m) => m[1])
@@ -112,9 +177,12 @@ for (const post of posts) {
 }
 
 if (pages.length === 0) {
-    console.error('No pages found. Stopping so the catalog is not wiped.');
+    console.error('No matching store pages found. Stopping so the catalog is not wiped.');
     process.exit(1);
 }
 
 fs.writeFileSync('pages.json', JSON.stringify(pages));
-console.log(`${posts.length} posts fetched | ${pages.length} pages | skipped ${skippedExpired} expired offers`);
+console.log(
+    `${posts.length} posts fetched | ${pages.length} store flyer pages | ` +
+    `skipped ${skippedExpired} expired | skipped ${skippedExcludedOrOther} general/special/other posts`
+);

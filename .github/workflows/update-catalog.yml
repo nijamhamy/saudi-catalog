@@ -33,8 +33,10 @@ jobs:
         env:
           GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          MAX_PER_RUN: '250'
-          CONCURRENCY: '3'
+          MAX_PER_RUN: '300'
+          BATCH_SIZE: '6'
+          CONCURRENCY: '2'
+          MIN_GAP_MS: '3000'
           RUN_BUDGET_MIN: '90'
 
       - name: Save catalog.json

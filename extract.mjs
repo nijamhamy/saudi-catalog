@@ -17,11 +17,12 @@ const num = (name, def) => {
     return Number.isFinite(v) && v > 0 ? v : def;
 };
 
-const MAX_PER_RUN = num('MAX_PER_RUN', 250);
-const CONCURRENCY = Math.min(4, Math.max(1, Math.round(num('CONCURRENCY', 3))));
-const MIN_GAP_MS = num('MIN_GAP_MS', 1200);
+const MAX_PER_RUN = num('MAX_PER_RUN', 300);
+const BATCH_SIZE = Math.min(10, Math.max(1, Math.round(num('BATCH_SIZE', 6)))); // 1 request = 6 pages
+const CONCURRENCY = Math.min(3, Math.max(1, Math.round(num('CONCURRENCY', 2))));
+const MIN_GAP_MS = num('MIN_GAP_MS', 3000);
 const RUN_BUDGET_MIN = num('RUN_BUDGET_MIN', 90);
-const TIMEOUT_MS = 90000;
+const TIMEOUT_MS = 120000;
 const MAX_TRIES = Math.max(6, KEYS.length * 2);
 const MAX_FAIL_STREAK = Math.max(6, KEYS.length * 2);
 
@@ -38,8 +39,11 @@ const rotateKey = (reason = '') => {
     console.warn(`Switched to key #${(keyIndex % KEYS.length) + 1}/${KEYS.length}${reason ? ` (${reason})` : ''}`);
 };
 
-const PROMPT = `Saudi supermarket flyer page. List every product with a price (SAR).
-JSON: {"items":[{"name":string,"oldPrice":number|null,"offerPrice":number}]}
+const PROMPT = `You are given multiple Saudi supermarket flyer pages labeled with page_id.
+For EACH page_id, extract every product with a price (SAR).
+Return JSON: {"pages":[{"page_id":string,"items":[{"name":string,"oldPrice":number|null,"offerPrice":number}]}]}
+Rules:
+- Keep exact page_id for each image. If a page has no valid products, return "items": [].
 - name: exact ENGLISH product name printed next to/under the item (brand + product + size if printed). Never translate from Arabic; skip items with no English name. Ignore store name, banners, dates, slogans, unit words (Per Bag, Per Kg).
 - A big price with small digits beside it is one price (134 + 99 = 134.99).
 - offerPrice = current price; oldPrice = crossed-out price or null.
@@ -73,11 +77,15 @@ const save = () => {
     fs.renameSync('catalog.json.tmp', 'catalog.json');
 };
 
-const todo = pages.filter((p) => !out[keyOf(p)]);
-const limit = Math.min(todo.length, MAX_PER_RUN);
+const todo = pages.filter((p) => !out[keyOf(p)]).slice(0, MAX_PER_RUN);
+const batches = [];
+for (let i = 0; i < todo.length; i += BATCH_SIZE) {
+    batches.push(todo.slice(i, i + BATCH_SIZE));
+}
+
 console.log(
-    `model: ${MODEL} | keys: ${KEYS.length} | pages: ${pages.length} | done: ${pages.length - todo.length} | ` +
-    `removed old: ${removed} | this run: ${limit} | workers: ${CONCURRENCY}`
+    `model: ${MODEL} | keys: ${KEYS.length} | pages: ${pages.length} | done: ${pages.length - pages.filter((p) => !out[keyOf(p)]).length} | ` +
+    `this run: ${todo.length} pages in ${batches.length} batches (${BATCH_SIZE}/req) | workers: ${CONCURRENCY}`
 );
 save();
 
@@ -85,7 +93,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => { save(); process.exit(1); });
 }
 
-/* ---------- shared pacing (all workers) ---------- */
+/* ---------- shared pacing ---------- */
 let nextSlot = 0;
 let pauseUntil = 0;
 const gate = async () => {
@@ -126,34 +134,38 @@ const retryAfterMs = (res, json) => {
     return Number.isFinite(s) ? s * 1000 : 0;
 };
 
-/* ---------- read one page ---------- */
-async function readPage(p, deadline) {
-    let b64, mime;
-    for (let a = 1; a <= 3; a++) {
-        try {
-            const r = await fetch(p.url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-            if (r.status === 404 || r.status === 410) return { state: 'fail', why: `image gone (${r.status})` };
-            if (!r.ok) throw new Error(`image HTTP ${r.status}`);
-            mime = (r.headers.get('content-type') || 'image/jpeg').split(';')[0];
-            b64 = Buffer.from(await r.arrayBuffer()).toString('base64');
-            break;
-        } catch (e) {
-            if (a === 3) return { state: 'fail', why: `image: ${e.message}` };
-            await sleep(jitter(2000 * a));
+/* ---------- read a batch of pages in 1 API request ---------- */
+async function readBatch(batch, deadline) {
+    const parts = [{ text: PROMPT }];
+    const loadedKeys = new Set();
+
+    await Promise.all(batch.map(async (p) => {
+        const k = keyOf(p);
+        for (let a = 1; a <= 3; a++) {
+            try {
+                const r = await fetch(p.url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+                if (r.status === 404 || r.status === 410) return;
+                if (!r.ok) throw new Error(`image HTTP ${r.status}`);
+                const mime = (r.headers.get('content-type') || 'image/jpeg').split(';')[0];
+                const b64 = Buffer.from(await r.arrayBuffer()).toString('base64');
+                parts.push({ text: `page_id: ${k}` });
+                parts.push({ inline_data: { mime_type: mime, data: b64 } });
+                loadedKeys.add(k);
+                return;
+            } catch {
+                if (a < 3) await sleep(jitter(1500 * a));
+            }
         }
-    }
+    }));
+
+    if (loadedKeys.size === 0) return { state: 'fail', why: 'all images in batch failed' };
 
     const body = JSON.stringify({
-        contents: [{
-            parts: [
-                { inline_data: { mime_type: mime, data: b64 } },
-                { text: PROMPT }
-            ]
-        }],
+        contents: [{ parts }],
         generationConfig: {
             responseMimeType: 'application/json',
             temperature: 0,
-            maxOutputTokens: 8192
+            maxOutputTokens: 16384
         }
     });
 
@@ -215,7 +227,20 @@ async function readPage(p, deadline) {
 
             try {
                 const parsed = JSON.parse(txt);
-                return { state: 'ok', items: cleanItems(Array.isArray(parsed) ? parsed : parsed.items) };
+                const pageList = Array.isArray(parsed?.pages) ? parsed.pages : [];
+                const results = {};
+                for (const entry of pageList) {
+                    const pid = String(entry?.page_id || '').trim();
+                    if (loadedKeys.has(pid)) {
+                        results[pid] = cleanItems(entry.items);
+                    }
+                }
+                if (Object.keys(results).length === 0) {
+                    why = 'no matching page_id returned';
+                    if (++parseFails >= 2) return { state: 'fail', why };
+                    continue;
+                }
+                return { state: 'ok', results };
             } catch {
                 why = `bad JSON (${cand?.finishReason || '?'})`;
                 if (++parseFails >= 2) return { state: 'fail', why };
@@ -230,31 +255,35 @@ async function readPage(p, deadline) {
 
 /* ---------- worker pool ---------- */
 const deadline = Date.now() + RUN_BUDGET_MIN * 60000;
-let claimed = 0, okCount = 0, failCount = 0, failStreak = 0, stopAll = false, fatalMsg = '';
+let claimed = 0, okPages = 0, failBatches = 0, failStreak = 0, stopAll = false, fatalMsg = '';
 
 async function worker() {
-    while (!stopAll && claimed < limit && Date.now() < deadline) {
-        const p = todo[claimed++];
-        const key = keyOf(p);
+    while (!stopAll && claimed < batches.length && Date.now() < deadline) {
+        const batchIdx = claimed++;
+        const batch = batches[batchIdx];
         const t0 = Date.now();
 
-        const r = await readPage(p, deadline);
+        const r = await readBatch(batch, deadline);
 
         if (r.state === 'ok') {
-            out[key] = { items: r.items };
-            okCount++;
+            let batchItems = 0;
+            for (const [pid, items] of Object.entries(r.results)) {
+                out[pid] = { items };
+                okPages++;
+                batchItems += items.length;
+            }
             failStreak = 0;
             save();
-            console.log(`[${okCount}] ${key}: ${r.items.length} items in ${Math.round((Date.now() - t0) / 1000)}s`);
+            console.log(`[Batch ${batchIdx + 1}/${batches.length}] ${Object.keys(r.results).length} pages, ${batchItems} items in ${Math.round((Date.now() - t0) / 1000)}s`);
         } else if (r.state === 'fatal') {
             fatalMsg = r.why;
             stopAll = true;
         } else {
-            failCount++;
+            failBatches++;
             if (!r.why.startsWith('run budget')) failStreak++;
-            console.warn(`[${key}] skipped for now: ${r.why}`);
+            console.warn(`[Batch ${batchIdx + 1}] skipped for now: ${r.why}`);
             if (failStreak >= MAX_FAIL_STREAK) {
-                console.warn(`${failStreak} pages failed in a row. Ending this run; later runs retry.`);
+                console.warn(`${failStreak} batches failed in a row. Ending this run; later runs retry.`);
                 stopAll = true;
             }
         }
@@ -266,8 +295,8 @@ await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 save();
 const items = Object.values(out).reduce((n, v) => n + (v.items?.length || 0), 0);
 console.log(
-    `finished. read this run: ${okCount} | failed (retry next run): ${failCount} | ` +
-    `pages in catalog: ${Object.keys(out).length} | products: ${items}`
+    `finished. pages read this run: ${okPages} | failed batches (retry next run): ${failBatches} | ` +
+    `total pages in catalog: ${Object.keys(out).length} | total products: ${items}`
 );
 
 if (fatalMsg) {
